@@ -1,88 +1,159 @@
+
 name: Grow Group Android APK Build
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   pull_request:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Test and Build Grow Group Android APK
+    name: Build Grow Group HVAC Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Java JDK 17
+      # 2. Setup Java JDK 17
+      - name: Setup Java JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - name: Set up Android SDK
+      # 3. Setup Android SDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK platform 37
+      # 4. Install Android SDK
+      - name: Install Android SDK Platform 37
         run: |
           yes | sdkmanager --licenses || true
           sdkmanager "platforms;android-37" "platform-tools"
 
-      # The project ZIP does not include gradlew/gradle-wrapper.jar.
-      # Install the project's declared Gradle version directly on the runner.
-      - name: Set up Gradle 9.3.1
+      # 5. Setup Gradle
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Extract Android project ZIP
+      # 6. Find and extract project ZIP
+      - name: Extract Android Project ZIP
+        shell: bash
         run: |
-          test -f Grow_Group_HVAC_Android_Project.zip
-          unzip -o Grow_Group_HVAC_Android_Project.zip -d . -x ".github/workflows/*"
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          echo "Android project files extracted successfully."
+          set -e
 
-      - name: Create debug signing key
-        run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          mapfile -t ZIP_FILES < <(
+            find . -maxdepth 1 -type f -iname '*.zip'
+          )
 
-      - name: Check Firebase configuration
-        run: |
-          if [ -f app/google-services.json ]; then
-            echo "Firebase configuration file found."
-          else
-            echo "::warning::Firebase configuration is missing. Cloud sign-in and Firestore need a valid app/google-services.json."
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Android project ZIP in repository root."
+            exit 1
           fi
 
-      - name: Run unit tests
-        run: gradle testDebugUnitTest --stacktrace
+          mkdir -p android-project
 
+          unzip -q -o "${ZIP_FILES[0]}" -d android-project
+
+          SETTINGS_FILE=$(find android-project \
+            -type f -name settings.gradle.kts \
+            -print -quit)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::settings.gradle.kts not found."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+
+          if [ ! -f "$PROJECT_DIR/build.gradle.kts" ]; then
+            echo "::error::Root build.gradle.kts not found."
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::App build.gradle.kts not found."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Android project extracted successfully."
+          echo "Project directory: $PROJECT_DIR"
+
+      # 7. Check Firebase configuration
+      - name: Check Firebase Configuration
+        run: |
+          if [ -f "$PROJECT_DIR/app/google-services.json" ]; then
+            echo "Firebase configuration found."
+          else
+            echo "::warning::google-services.json is missing. Firebase features may require configuration."
+          fi
+
+      # 8. Check Gradle configuration
+      - name: Verify Gradle Project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle --version
+          gradle tasks --no-daemon
+
+      # 9. Run unit tests
+      - name: Run Unit Tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle --no-daemon testDebugUnitTest --stacktrace
+
+      # 10. Build Debug APK
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle --no-daemon assembleDebug --stacktrace
 
+      # 11. Verify APK
       - name: Verify APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK file was not generated."
+            exit 1
+          fi
+
+          echo "APK successfully generated."
           ls -lh "$APK"
 
+      # 12. Upload APK to GitHub
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Grow-Group-HVAC-Management-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      # 13. Build summary
+      - name: Build Summary
+        if: success()
+        run: |
+          echo "## Grow Group Android APK Build Successful" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "APK has been generated successfully." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Download: Actions → Artifacts" >> $GITHUB_STEP_SUMMARY
